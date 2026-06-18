@@ -9,6 +9,8 @@ import json
 import logging
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -39,10 +41,201 @@ logger = logging.getLogger(__name__)
 JOB_TTL_SECONDS = 60 * 60
 JOB_STORE: dict[str, dict[str, Any]] = {}
 JOB_STORE_LOCK = threading.Lock()
-JOB_QUEUE: list[tuple[str, Path, str]] = []
+JOB_QUEUE: list[dict[str, Any]] = []
 CANCEL_EVENTS: dict[str, threading.Event] = {}
 RUNNING_JOB_ID: str | None = None
 QUEUE_PROCESSOR_ACTIVE = False
+
+# Lazily-initialised singleton — created on first CRM request so the server
+# can still boot if the auth file isn't present yet.
+_CRM_CLIENT: Any = None
+_CRM_CLIENT_LOCK = threading.Lock()
+
+
+def _get_crm_client() -> Any:
+    global _CRM_CLIENT
+    with _CRM_CLIENT_LOCK:
+        if _CRM_CLIENT is None:
+            from src.crm_client import CRMClient  # lazy import
+            _CRM_CLIENT = CRMClient()
+        return _CRM_CLIENT
+
+
+# CRM auth status: cached for AUTH_CACHE_TTL_SECONDS to avoid hammering the API.
+AUTH_CACHE_TTL_SECONDS = 60
+_CRM_AUTH_CACHE: dict[str, Any] = {"checked_at": 0.0, "logged_in": False, "error": None}
+_CRM_AUTH_LOCK = threading.Lock()
+
+# Sberbank login subprocess (started from the UI). Tracked so we can poll
+# completion from the frontend.
+_CRM_LOGIN_PROCESS: subprocess.Popen | None = None
+_CRM_LOGIN_LOCK = threading.Lock()
+_CRM_LOGIN_STARTED_AT: float = 0.0
+
+
+def _verify_crm_auth() -> tuple[bool, str | None]:
+    """Quickly verify CRM cookies still work.
+
+    Returns ``(logged_in, error)``. Caches the result for AUTH_CACHE_TTL_SECONDS
+    so multiple UI requests don't each trigger an API roundtrip.
+    """
+    now = time.time()
+    with _CRM_AUTH_LOCK:
+        age = now - _CRM_AUTH_CACHE["checked_at"]
+        if age < AUTH_CACHE_TTL_SECONDS:
+            return _CRM_AUTH_CACHE["logged_in"], _CRM_AUTH_CACHE["error"]
+
+    # Cache miss or stale — do a real check.
+    try:
+        from src.crm_client import CRMClient, CRMError, DEFAULT_AUTH_PATH
+    except ImportError as exc:
+        logged_in, error = False, f"crm_client import failed: {exc}"
+    else:
+        if not DEFAULT_AUTH_PATH.exists():
+            logged_in, error = False, None  # never logged in — not an error
+        else:
+            try:
+                client = CRMClient()
+                client.list_b2b_requests(max_records=1)
+                logged_in, error = True, None
+                # Reset cached client too — fresh cookies may have been loaded.
+                global _CRM_CLIENT
+                with _CRM_CLIENT_LOCK:
+                    _CRM_CLIENT = None
+            except CRMError as exc:
+                logged_in = False
+                error = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                logged_in = False
+                error = f"{type(exc).__name__}: {exc}"
+
+    with _CRM_AUTH_LOCK:
+        _CRM_AUTH_CACHE["checked_at"] = now
+        _CRM_AUTH_CACHE["logged_in"] = logged_in
+        _CRM_AUTH_CACHE["error"] = error
+    return logged_in, error
+
+
+def _invalidate_crm_auth_cache() -> None:
+    with _CRM_AUTH_LOCK:
+        _CRM_AUTH_CACHE["checked_at"] = 0.0
+
+
+def _start_crm_login() -> dict[str, Any]:
+    """Spawn ``scripts/sbercrm_login.py`` in a headed browser.
+
+    Returns ``{"started": bool, "error": str | None}``. If a login is already
+    running, returns started=False so the UI can keep polling the existing one.
+    """
+    global _CRM_LOGIN_PROCESS, _CRM_LOGIN_STARTED_AT
+
+    with _CRM_LOGIN_LOCK:
+        if _CRM_LOGIN_PROCESS is not None:
+            poll = _CRM_LOGIN_PROCESS.poll()
+            if poll is None:
+                return {
+                    "started": False,
+                    "already_running": True,
+                    "error": None,
+                }
+            # Process finished — clear it before starting a new one.
+            _CRM_LOGIN_PROCESS = None
+
+        script_path = str(ROOT_DIR / "scripts" / "sbercrm_login.py")
+        if not os.path.exists(script_path):
+            return {"started": False, "error": f"Login script not found: {script_path}"}
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT_DIR)
+
+        # Open a log file so we can inspect what happened if it fails.
+        log_dir = ROOT_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"sbercrm_login_{time.strftime('%Y%m%d_%H%M%S')}.log"
+
+        try:
+            log_file = open(log_path, "w", encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            log_file = None
+            logger.warning("Could not open login log file %s: %s", log_path, exc)
+
+        try:
+            proc = subprocess.Popen(  # noqa: S603
+                [sys.executable, "-u", script_path],
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                cwd=str(ROOT_DIR),
+            )
+        except FileNotFoundError as exc:
+            return {"started": False, "error": f"Python interpreter missing: {exc}"}
+        except Exception as exc:  # noqa: BLE001
+            return {"started": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        _CRM_LOGIN_PROCESS = proc
+        _CRM_LOGIN_STARTED_AT = time.time()
+        logger.info("Started sbercrm_login.py (pid=%d), log: %s", proc.pid, log_path)
+        return {"started": True, "pid": proc.pid, "log_path": str(log_path), "error": None}
+
+
+def _poll_crm_login() -> dict[str, Any]:
+    """Check status of the running login subprocess."""
+    global _CRM_LOGIN_PROCESS
+
+    with _CRM_LOGIN_LOCK:
+        proc = _CRM_LOGIN_PROCESS
+        started_at = _CRM_LOGIN_STARTED_AT
+
+    if proc is None:
+        return {
+            "running": False,
+            "completed": False,
+            "error": None,
+            "elapsed": 0,
+        }
+
+    elapsed = time.time() - started_at
+    poll = proc.poll()
+    if poll is None:
+        return {
+            "running": True,
+            "completed": False,
+            "error": None,
+            "elapsed": int(elapsed),
+        }
+
+    # Process exited — figure out success/failure.
+    # stderr was redirected to stdout (which goes to log file), so nothing to read here.
+    with _CRM_LOGIN_LOCK:
+        _CRM_LOGIN_PROCESS = None
+
+    _invalidate_crm_auth_cache()
+    logged_in, auth_error = _verify_crm_auth()
+
+    logger.info(
+        "sbercrm_login.py finished: exit_code=%s, logged_in=%s, auth_error=%s",
+        poll,
+        logged_in,
+        auth_error,
+    )
+
+    error_msg = None
+    if not logged_in:
+        if poll != 0:
+            error_msg = f"Login script exited with code {poll}."
+            if auth_error:
+                error_msg += f" Auth check: {auth_error}"
+        else:
+            error_msg = auth_error or "Auth still not working after login."
+
+    return {
+        "running": False,
+        "completed": True,
+        "exit_code": poll,
+        "logged_in": logged_in,
+        "error": error_msg,
+        "elapsed": int(elapsed),
+    }
 
 
 def configure_logging() -> None:
@@ -778,8 +971,25 @@ def _start_queue_processor_if_needed() -> None:
 
 
 def _schedule_job(job_id: str, brief_path: Path, original_name: str) -> None:
+    _schedule_job_payload({
+        "job_id": job_id,
+        "kind": "upload",
+        "brief_path": brief_path,
+        "original_name": original_name,
+    })
+
+
+def _schedule_crm_job(job_id: str, record_id: str) -> None:
+    _schedule_job_payload({
+        "job_id": job_id,
+        "kind": "crm",
+        "record_id": record_id,
+    })
+
+
+def _schedule_job_payload(payload: dict[str, Any]) -> None:
     with JOB_STORE_LOCK:
-        JOB_QUEUE.append((job_id, brief_path, original_name))
+        JOB_QUEUE.append(payload)
         _refresh_queue_positions_locked()
     _start_queue_processor_if_needed()
 
@@ -796,7 +1006,8 @@ def _process_queue() -> None:
             if RUNNING_JOB_ID is not None or not JOB_QUEUE:
                 pass
             else:
-                job_id, brief_path, original_name = JOB_QUEUE.pop(0)
+                payload = JOB_QUEUE.pop(0)
+                job_id = payload["job_id"]
                 job = JOB_STORE.get(job_id)
                 if job and job["status"] == "cancelled":
                     continue
@@ -805,13 +1016,93 @@ def _process_queue() -> None:
                 RUNNING_JOB_ID = job_id
                 _refresh_queue_positions_locked()
                 thread = threading.Thread(
-                    target=_run_job,
-                    args=(job_id, brief_path, original_name),
+                    target=_dispatch_job,
+                    args=(payload,),
                     daemon=True,
                 )
                 thread.start()
 
         time.sleep(0.5)
+
+
+def _dispatch_job(payload: dict[str, Any]) -> None:
+    if payload.get("kind") == "crm":
+        _run_crm_job(payload["job_id"], payload["record_id"])
+    else:
+        _run_job(payload["job_id"], payload["brief_path"], payload["original_name"])
+
+
+def _run_crm_job(job_id: str, record_id: str) -> None:
+    global RUNNING_JOB_ID
+    cancel_event = threading.Event()
+    CANCEL_EVENTS[job_id] = cancel_event
+
+    try:
+        settings = AgentSettings.from_env()
+        if not settings.api_key:
+            raise ValueError("DEEPSEEK_API_KEY не задан в .env")
+
+        def _progress_callback(message: str) -> None:
+            if cancel_event.is_set():
+                raise PipelineCancelledError("Pipeline cancelled by user")
+            _append_job_progress(job_id, message)
+
+        client_crm = _get_crm_client()
+        _append_job_progress(job_id, "Скачиваю ТЗ из CRM...")
+        bundle = client_crm.fetch_brief_bundle(record_id, ROOT_DIR / ".runtime" / "crm" / record_id)
+
+        request_meta = bundle["request"]
+        inn = bundle["inn"]
+        raw_brief = bundle["brief_path"]
+        _append_job_progress(
+            job_id,
+            f"      -> {request_meta.name_safe}.xlsx ({raw_brief.stat().st_size} bytes)",
+        )
+
+        _append_job_progress(job_id, "Обогащаю ТЗ данными из CRM (ИНН + название)...")
+        from src.excel_enricher import enrich_brief_copy
+        enriched_path = raw_brief.parent / f"{request_meta.name_safe}_enriched.xlsx"
+        enrich_brief_copy(
+            raw_brief,
+            enriched_path,
+            client_name=request_meta.organization_name or request_meta.name,
+            client_inn=inn,
+        )
+
+        _append_job_progress(job_id, "Запускаю пайплайн DeepSeek...")
+        ds_client = create_openai_client(settings)
+        result = run_pipeline(
+            str(enriched_path),
+            str(ROOT_DIR / "output" / "crm" / record_id),
+            settings,
+            ds_client,
+            progress=_progress_callback,
+            cancel_event=cancel_event,
+        )
+
+        if result.status == "needs_revision" and result.review is not None:
+            _mark_job_needs_revision(job_id, result.review)
+            logger.info("CRM brief %s requires revision", record_id)
+            return
+
+        logger.info("Generated notebook for CRM request %s", record_id)
+        final_dir = ROOT_DIR / "output" / "ui"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        final_path = _unique_path(final_dir / Path(result.output_path).name)
+        shutil.copy2(result.output_path, final_path)
+        _finish_job(job_id, str(final_path))
+    except PipelineCancelledError:
+        logger.info("CRM job %s was cancelled by user", job_id)
+        with JOB_STORE_LOCK:
+            if RUNNING_JOB_ID == job_id:
+                RUNNING_JOB_ID = None
+    except BriefExtractionError as exc:
+        _fail_job(job_id, f"Не удалось разобрать бриф: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("CRM notebook generation failed for job %s", job_id)
+        _fail_job(job_id, f"Ошибка генерации: {type(exc).__name__}: {exc}")
+    finally:
+        CANCEL_EVENTS.pop(job_id, None)
 
 
 def _run_job(job_id: str, brief_path: Path, original_name: str) -> None:
@@ -875,6 +1166,10 @@ class B2BUIHandler(BaseHTTPRequestHandler):
             self._send_file(WEB_DIR / "index.html")
             return
 
+        if self.path in {"/crm", "/crm/"}:
+            self._send_file(WEB_DIR / "crm.html")
+            return
+
         if self.path.startswith("/static/"):
             requested = STATIC_DIR / unquote(self.path.removeprefix("/static/"))
             try:
@@ -893,13 +1188,41 @@ class B2BUIHandler(BaseHTTPRequestHandler):
             self._handle_job_get()
             return
 
+        if self.path.rstrip("/") == "/api/crm/requests":
+            self._handle_crm_requests_list()
+            return
+
+        if self.path.startswith("/api/crm/requests/"):
+            self._handle_crm_request_detail()
+            return
+
+        if self.path.rstrip("/") == "/api/crm/auth/status":
+            self._handle_crm_auth_status()
+            return
+
+        if self.path.rstrip("/") == "/api/crm/auth/wait":
+            self._handle_crm_auth_wait()
+            return
+
         self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        if self.path != "/api/generate":
-            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+        if self.path == "/api/generate":
+            self._handle_generate()
             return
 
+        if self.path.startswith("/api/crm/process/"):
+            self._handle_crm_process()
+            return
+
+        if self.path.rstrip("/") == "/api/crm/auth/login":
+            self._handle_crm_auth_login()
+            return
+
+        self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+        return
+
+    def _handle_generate(self) -> None:
         _cleanup_jobs()
 
         try:
@@ -913,6 +1236,144 @@ class B2BUIHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(payload, HTTPStatus.ACCEPTED)
+
+    def _handle_crm_requests_list(self) -> None:
+        try:
+            client = _get_crm_client()
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(
+                {"error": f"CRM недоступен: {type(exc).__name__}: {exc}"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+
+        try:
+            requests_list = client.list_b2b_requests(max_records=50)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to list CRM requests")
+            self._send_json(
+                {"error": f"Не удалось получить список: {type(exc).__name__}: {exc}"},
+                HTTPStatus.BAD_GATEWAY,
+            )
+            return
+
+        payload = {
+            "count": len(requests_list),
+            "requests": [
+                {
+                    "record_id": r.record_id,
+                    "name": r.name,
+                    "reg_number": r.reg_number,
+                    "state": r.state,
+                    "owner": r.owner,
+                    "organization_id": r.organization_id,
+                    "organization_name": r.organization_name,
+                    "sub_product": r.sub_product,
+                    "territorial_bank": r.territorial_bank,
+                    "customer_segment": r.customer_segment,
+                    "comment": r.comment,
+                    "deadline": r.deadline,
+                    "created_date": r.created_date,
+                    "web_url": r.web_url,
+                }
+                for r in requests_list
+            ],
+        }
+        self._send_json(payload, HTTPStatus.OK)
+
+    def _handle_crm_request_detail(self) -> None:
+        parts = self.path.rstrip("/").split("/")
+        # /api/crm/requests/{record_id}
+        if len(parts) != 5:
+            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+            return
+        record_id = parts[4]
+
+        try:
+            client = _get_crm_client()
+            request_meta = client.get_request(record_id)
+            inn = client.get_inn(record_id)
+            files = client.list_files(record_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to fetch CRM request %s", record_id)
+            self._send_json(
+                {"error": f"CRM error: {type(exc).__name__}: {exc}"},
+                HTTPStatus.BAD_GATEWAY,
+            )
+            return
+
+        payload = {
+            "record_id": request_meta.record_id,
+            "name": request_meta.name,
+            "reg_number": request_meta.reg_number,
+            "state": request_meta.state,
+            "owner": request_meta.owner,
+            "organization_id": request_meta.organization_id,
+            "organization_name": request_meta.organization_name,
+            "sub_product": request_meta.sub_product,
+            "territorial_bank": request_meta.territorial_bank,
+            "customer_segment": request_meta.customer_segment,
+            "comment": request_meta.comment,
+            "deadline": request_meta.deadline,
+            "created_date": request_meta.created_date,
+            "web_url": request_meta.web_url,
+            "inn": inn,
+            "files": [
+                {
+                    "key": f.key,
+                    "name": f.name,
+                    "size": f.size,
+                    "type": f.type,
+                    "created_date": f.created_date,
+                }
+                for f in files
+            ],
+        }
+        self._send_json(payload, HTTPStatus.OK)
+
+    def _handle_crm_process(self) -> None:
+        _cleanup_jobs()
+        record_id = self.path.removeprefix("/api/crm/process/").split("?", 1)[0]
+        if not record_id:
+            self._send_json({"error": "record_id required"}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            client = _get_crm_client()
+            # Validate record exists and is fetchable before queueing.
+            client.get_request(record_id)
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(
+                {"error": f"Не удалось найти запрос в CRM: {type(exc).__name__}: {exc}"},
+                HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        job_id, _ = _create_job(f"CRM: {record_id[:8]}")
+        _schedule_crm_job(job_id, record_id)
+        payload = _job_payload(job_id)
+        if payload is None:
+            self._send_json({"error": "Failed to create job"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        self._send_json(payload, HTTPStatus.ACCEPTED)
+
+    def _handle_crm_auth_status(self) -> None:
+        logged_in, error = _verify_crm_auth()
+        payload = {
+            "logged_in": logged_in,
+            "error": error,
+            "checked_at": _CRM_AUTH_CACHE["checked_at"],
+        }
+        self._send_json(payload, HTTPStatus.OK)
+
+    def _handle_crm_auth_login(self) -> None:
+        result = _start_crm_login()
+        status = HTTPStatus.OK if result.get("started") or result.get("already_running") else HTTPStatus.INTERNAL_SERVER_ERROR
+        self._send_json(result, status)
+
+    def _handle_crm_auth_wait(self) -> None:
+        payload = _poll_crm_login()
+        self._send_json(payload, HTTPStatus.OK)
 
     def do_DELETE(self) -> None:
         if not self.path.startswith("/api/jobs/"):
